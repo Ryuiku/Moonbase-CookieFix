@@ -122,27 +122,57 @@ public class SeerrSessionService
         return value.Length > 0;
     }
 
-    // Reads connect.sid (URL-decoded) from a response, preferring the Set-Cookie header
-    // since CookieContainer.GetCookies can miss it for IP-based hosts. Storing one
-    // canonical decoded form keeps capture and rotation consistent.
-    private static string? ReadSessionCookie(HttpResponseMessage response, CookieContainer jar, string seerrUrl)
+    // Cookies that Seerr's CSRF middleware sets alongside the session cookie.
+    // Anything else in Set-Cookie is assumed to be the session cookie itself.
+    private static readonly string[] NonSessionCookieNames = { "XSRF-TOKEN", "_csrf" };
+
+    // Reads the session cookie (URL-decoded) from a response, preferring the Set-Cookie
+    // header since CookieContainer.GetCookies can miss it for IP-based hosts.
+    //
+    // The cookie name is NOT hardcoded. Express's express-session middleware defaults to
+    // "connect.sid", which Jellyseerr/Overseerr use, but a Seerr deployment can override the
+    // name (e.g. a "sb.sid" cookie has been observed on a stack that rebrands cookies as
+    // "sb.*"). We instead treat whichever Set-Cookie entry isn't a known CSRF cookie as the
+    // session cookie, and return both its name and value so the name can be persisted and
+    // replayed on later requests.
+    private static (string? Name, string? Value) ReadSessionCookie(HttpResponseMessage response, CookieContainer jar, string seerrUrl)
     {
         if (response.Headers.TryGetValues("Set-Cookie", out var setCookieHeaders))
         {
             foreach (var header in setCookieHeaders)
             {
-                if (header.StartsWith("connect.sid=", StringComparison.OrdinalIgnoreCase))
-                {
-                    var value = header.Substring("connect.sid=".Length);
-                    var semi = value.IndexOf(';');
-                    if (semi >= 0) value = value.Substring(0, semi);
-                    return Uri.UnescapeDataString(value);
-                }
+                var eq = header.IndexOf('=');
+                if (eq <= 0) continue;
+
+                var name = header[..eq];
+                if (NonSessionCookieNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    continue;
+
+                var value = header[(eq + 1)..];
+                var semi = value.IndexOf(';');
+                if (semi >= 0) value = value[..semi];
+
+                if (value.Length > 0)
+                    return (name, Uri.UnescapeDataString(value));
             }
         }
 
-        var raw = jar.GetCookies(new Uri(seerrUrl))["connect.sid"]?.Value;
-        return string.IsNullOrEmpty(raw) ? null : Uri.UnescapeDataString(raw);
+        // Fall back to whatever the CookieContainer captured, checking the historical
+        // default name first, then any other cookie the jar picked up for this host.
+        var jarCookies = jar.GetCookies(new Uri(seerrUrl));
+        var known = jarCookies["connect.sid"];
+        if (known != null && !string.IsNullOrEmpty(known.Value))
+            return ("connect.sid", Uri.UnescapeDataString(known.Value));
+
+        foreach (Cookie cookie in jarCookies)
+        {
+            if (NonSessionCookieNames.Contains(cookie.Name, StringComparer.OrdinalIgnoreCase))
+                continue;
+            if (!string.IsNullOrEmpty(cookie.Value))
+                return (cookie.Name, Uri.UnescapeDataString(cookie.Value));
+        }
+
+        return (null, null);
     }
 
     // Maps a non-API upstream response (a redirect or an HTML proxy login/error page)
@@ -293,7 +323,7 @@ public class SeerrSessionService
                 };
             }
 
-            var sessionCookie = ReadSessionCookie(response, cookieContainer, seerrUrl);
+            var (sessionCookieName, sessionCookie) = ReadSessionCookie(response, cookieContainer, seerrUrl);
 
             if (string.IsNullOrEmpty(sessionCookie))
             {
@@ -314,6 +344,7 @@ public class SeerrSessionService
             {
                 JellyfinUserId = userId,
                 SessionCookie = sessionCookie,
+                SessionCookieName = sessionCookieName ?? "connect.sid",
                 SeerrUserId = userInfo.TryGetProperty("id", out var idProp) ? idProp.GetInt32() : 0,
                 Username = username,
                 DisplayName = userInfo.TryGetProperty("displayName", out var dnProp) ? dnProp.GetString() : username,
@@ -399,7 +430,7 @@ public class SeerrSessionService
         try
         {
             var cookieContainer = new CookieContainer();
-            cookieContainer.Add(new Uri(seerrUrl), new Cookie("connect.sid", session.SessionCookie));
+            cookieContainer.Add(new Uri(seerrUrl), new Cookie(session.SessionCookieName, session.SessionCookie));
 
             using var handler = new HttpClientHandler
             {
@@ -440,7 +471,7 @@ public class SeerrSessionService
     }
 
     /// <summary>
-    /// Checks if Seerr rotated the connect.sid cookie and updates the session if so.
+    /// Checks if Seerr rotated the session cookie and updates the session if so.
     /// Express.js with rolling sessions may issue a new cookie on every response.
     /// </summary>
     private async Task CheckForRotatedCookieAsync(
@@ -449,10 +480,14 @@ public class SeerrSessionService
         CookieContainer cookieContainer,
         string seerrUrl)
     {
-        var updatedCookie = ReadSessionCookie(response, cookieContainer, seerrUrl);
+        var (updatedName, updatedCookie) = ReadSessionCookie(response, cookieContainer, seerrUrl);
         if (!string.IsNullOrEmpty(updatedCookie) && updatedCookie != session.SessionCookie)
         {
             session.SessionCookie = updatedCookie;
+            if (!string.IsNullOrEmpty(updatedName))
+            {
+                session.SessionCookieName = updatedName;
+            }
             await SaveSessionAsync(session);
         }
     }
@@ -520,7 +555,7 @@ public class SeerrSessionService
         try
         {
             var cookieContainer = new CookieContainer();
-            cookieContainer.Add(new Uri(seerrUrl), new Cookie("connect.sid", session.SessionCookie));
+            cookieContainer.Add(new Uri(seerrUrl), new Cookie(session.SessionCookieName, session.SessionCookie));
 
             using var handler = new HttpClientHandler
             {
@@ -664,9 +699,17 @@ public class SeerrSession
     [JsonPropertyName("jellyfinUserId")]
     public Guid JellyfinUserId { get; set; }
 
-    /// <summary>The Seerr connect.sid session cookie value.</summary>
+    /// <summary>The Seerr session cookie value.</summary>
     [JsonPropertyName("sessionCookie")]
     public string SessionCookie { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The name of the session cookie as issued by Seerr (e.g. "connect.sid" on
+    /// Jellyseerr/Overseerr, but deployments can rebrand it, e.g. "sb.sid").
+    /// Defaults to "connect.sid" so sessions saved before this field existed keep working.
+    /// </summary>
+    [JsonPropertyName("sessionCookieName")]
+    public string SessionCookieName { get; set; } = "connect.sid";
 
     /// <summary>The Seerr internal user ID.</summary>
     [JsonPropertyName("seerrUserId")]
