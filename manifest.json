@@ -12,7 +12,7 @@
                              "version":  "1.9.1-cookiefix",
                              "changelog":  "Bug Fixes:\n\n- Altered SeerSession handling to handle a set-cookie with a nonstandard header.\n- Altered Build.ps1 to not corrupt Manifest.json and to properly build meta.json",
                              "targetAbi":  "10.11.11.0",
-                             "sourceUrl":  "https://github.com/Moonfin-Client/Plugin/releases/download/1.9.1/Moonfin.Server-1.9.1.0.zip",
+                             "sourceUrl":  "https://github.com/Ryuiku/Moonbase-CookieFix/releases/download/1.9.1-cookiefix/Moonfin.Server-1.9.1-cookiefix.zip",
                              "checksum":  "0CCB8D54FF9BB68C85F286F99A83E111",
                              "timestamp":  "2026-07-08T02:24:12",
                              "dependencies":  [
